@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+option java_multiple_files = true;
+option java_package = "com.raft_consensus.grpc";
+option java_outer_classname = "RaftProto";
+
+package raft;
+
+// ===== RAFT Consensus RPCs =====
+service RaftService {
+    // Called by candidates to gather votes during leader election
+    rpc RequestVote (VoteRequest) returns (VoteResponse);
+
+    // Called by leader to replicate log entries and as heartbeat
+    rpc AppendEntries (AppendEntriesRequest) returns (AppendEntriesResponse);
+}
+
+// ===== Leader Election Messages =====
+message VoteRequest {
+    int32 term = 1;            // candidate's term
+    string candidateId = 2;    // candidate requesting vote
+    int32 lastLogIndex = 3;    // index of candidate's last log entry
+    int32 lastLogTerm = 4;     // term of candidate's last log entry
+}
+
+message VoteResponse {
+    int32 term = 1;            // currentTerm, for candidate to update itself
+    bool voteGranted = 2;      // true means candidate received vote
+}
+
+// ===== Log Replication Messages =====
+message LogEntry {
+    int32 term = 1;            // term when entry was received by leader
+    int32 index = 2;           // position in the log
+    string command = 3;        // command for state machine (e.g., "SET key value")
+}
+
+message AppendEntriesRequest {
+    int32 term = 1;            // leader's term
+    string leaderId = 2;       // so follower can redirect clients
+    int32 prevLogIndex = 3;    // index of log entry immediately preceding new ones
+    int32 prevLogTerm = 4;     // term of prevLogIndex entry
+    repeated LogEntry entries = 5;  // log entries to store (empty for heartbeat)
+    int32 leaderCommit = 6;    // leader's commitIndex
+}
+
+message AppendEntriesResponse {
+    int32 term = 1;            // currentTerm, for leader to update itself
+    bool success = 2;          // true if follower matched prevLogIndex and prevLogTerm
+}
