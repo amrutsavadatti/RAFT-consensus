@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -77,7 +78,8 @@ public class RaftScheduler implements RaftGrpcService.ElectionTimerResetter {
     }
 
     /**
-     * Leaders send heartbeats to all peers at a fixed interval.
+     * Leaders send per-peer AppendEntries with tailored log entries.
+     * This serves as both heartbeat and log replication.
      */
     @Scheduled(fixedRateString = "${raft.heartbeat-interval:500}")
     public void heartbeatTick() {
@@ -85,25 +87,48 @@ public class RaftScheduler implements RaftGrpcService.ElectionTimerResetter {
             return;
         }
 
-        // Build heartbeat (empty AppendEntries)
-        AppendEntriesRequest heartbeat = AppendEntriesRequest.newBuilder()
-                .setTerm(raftNode.getCurrentTerm())
-                .setLeaderId(raftNode.getNodeId())
-                .setPrevLogIndex(raftNode.getLastLogIndex())
-                .setPrevLogTerm(raftNode.getLastLogTerm())
-                .setLeaderCommit(raftNode.getCommitIndex())
-                // entries is empty — this is a heartbeat
-                .build();
-
         for (String peer : properties.getPeers()) {
-            AppendEntriesResponse response = grpcClient.appendEntries(peer, heartbeat);
-            if (response != null && response.getTerm() > raftNode.getCurrentTerm()) {
-                // A peer has a higher term — we're no longer the leader
+            // Get per-peer replication data (entries + prevLog info)
+            RaftNode.ReplicationData data = raftNode.getReplicationData(peer);
+
+            // Build per-peer AppendEntries with actual log entries
+            AppendEntriesRequest.Builder builder = AppendEntriesRequest.newBuilder()
+                    .setTerm(raftNode.getCurrentTerm())
+                    .setLeaderId(raftNode.getNodeId())
+                    .setPrevLogIndex(data.prevLogIndex())
+                    .setPrevLogTerm(data.prevLogTerm())
+                    .setLeaderCommit(data.leaderCommit());
+
+            // Convert core RaftLogEntry -> protobuf LogEntry
+            for (RaftLogEntry entry : data.entries()) {
+                builder.addEntries(LogEntry.newBuilder()
+                        .setTerm(entry.getTerm())
+                        .setIndex(entry.getIndex())
+                        .setCommand(entry.getCommand())
+                        .build());
+            }
+
+            AppendEntriesRequest request = builder.build();
+            AppendEntriesResponse response = grpcClient.appendEntries(peer, request);
+
+            if (response == null) {
+                continue; // Peer unreachable
+            }
+
+            if (response.getTerm() > raftNode.getCurrentTerm()) {
                 log.info("[{}] Peer {} has higher term {}. Stepping down.",
                         raftNode.getNodeId(), peer, response.getTerm());
                 raftNode.processVoteResponse(response.getTerm(), false); // triggers stepDown
                 return;
             }
+
+            // Compute lastEntryIndex: the index of the last entry we sent
+            List<RaftLogEntry> sentEntries = data.entries();
+            int lastEntryIndex = sentEntries.isEmpty()
+                    ? data.prevLogIndex()
+                    : sentEntries.get(sentEntries.size() - 1).getIndex();
+
+            raftNode.handleAppendEntriesResponse(peer, response.getSuccess(), response.getTerm(), lastEntryIndex);
         }
     }
 

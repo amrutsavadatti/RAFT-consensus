@@ -1,6 +1,8 @@
 package com.raft_consensus.rest;
 
+import com.raft_consensus.core.RaftLogEntry;
 import com.raft_consensus.core.RaftNode;
+import com.raft_consensus.core.NodeState;
 import com.raft_consensus.config.RaftProperties;
 import org.springframework.web.bind.annotation.*;
 
@@ -37,9 +39,52 @@ public class RaftController {
         status.put("votedFor", raftNode.getVotedFor());
         status.put("leaderId", raftNode.getCurrentLeaderId());
         status.put("commitIndex", raftNode.getCommitIndex());
+        status.put("lastApplied", raftNode.getLastApplied());
         status.put("logSize", raftNode.getLogEntries().size());
+        status.put("storeSize", raftNode.getStateMachine().size());
+        status.put("nextIndex", raftNode.getNextIndex());
+        status.put("matchIndex", raftNode.getMatchIndex());
         status.put("peers", properties.getPeers());
         return status;
+    }
+
+    /**
+     * POST /api/command
+     * Submit a command to the leader. Returns error with leaderId if not leader.
+     */
+    @PostMapping("/command")
+    public Map<String, Object> submitCommand(@RequestBody Map<String, String> body) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        String command = body.get("command");
+
+        if (command == null || command.isBlank()) {
+            result.put("success", false);
+            result.put("error", "Missing 'command' field");
+            return result;
+        }
+
+        RaftLogEntry entry = raftNode.appendCommand(command);
+        if (entry == null) {
+            result.put("success", false);
+            result.put("error", "Not the leader");
+            result.put("leaderId", raftNode.getCurrentLeaderId());
+            return result;
+        }
+
+        result.put("success", true);
+        result.put("index", entry.getIndex());
+        result.put("term", entry.getTerm());
+        result.put("command", entry.getCommand());
+        return result;
+    }
+
+    /**
+     * GET /api/store
+     * Returns the current state machine key-value contents.
+     */
+    @GetMapping("/store")
+    public Map<String, String> getStore() {
+        return raftNode.getStateMachine().getSnapshot();
     }
 
     /**

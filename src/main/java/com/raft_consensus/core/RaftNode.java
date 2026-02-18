@@ -4,7 +4,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -30,7 +32,11 @@ public class RaftNode {
     private int lastApplied = 0;
 
     // --- Volatile State (on leaders) ---
-    // These will be initialized when this node becomes leader (Phase 3)
+    private final Map<String, Integer> nextIndex = new HashMap<>();
+    private final Map<String, Integer> matchIndex = new HashMap<>();
+
+    // --- State Machine ---
+    private final StateMachine stateMachine = new StateMachine();
 
     // --- Node State ---
     private NodeState state = NodeState.FOLLOWER;
@@ -149,6 +155,9 @@ public class RaftNode {
                 commitIndex = Math.min(leaderCommit, logEntries.size());
             }
 
+            // Apply committed entries to state machine
+            applyCommitted();
+
             if (!entries.isEmpty()) {
                 log.info("[{}] Appended {} entries from leader {}. Log size: {}",
                         nodeId, entries.size(), leaderId, logEntries.size());
@@ -157,6 +166,135 @@ public class RaftNode {
             return new AppendResult(currentTerm, true);
         } finally {
             lock.unlock();
+        }
+    }
+
+    // ===== LOG REPLICATION (Leader) =====
+
+    /**
+     * Leader appends a client command to its own log.
+     * Returns the entry if this node is the leader, null otherwise.
+     */
+    public RaftLogEntry appendCommand(String command) {
+        lock.lock();
+        try {
+            if (state != NodeState.LEADER) {
+                return null;
+            }
+            int index = logEntries.size() + 1;
+            RaftLogEntry entry = new RaftLogEntry(currentTerm, index, command);
+            logEntries.add(entry);
+            log.info("[{}] Leader appended command: {} at index {}", nodeId, command, index);
+            return entry;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Returns replication data for a specific peer: entries to send,
+     * prevLogIndex, and prevLogTerm, based on nextIndex[peer].
+     */
+    public ReplicationData getReplicationData(String peerId) {
+        lock.lock();
+        try {
+            int peerNextIndex = nextIndex.getOrDefault(peerId, logEntries.size() + 1);
+            int prevLogIndex = peerNextIndex - 1;
+            int prevLogTerm = 0;
+            if (prevLogIndex > 0 && prevLogIndex <= logEntries.size()) {
+                prevLogTerm = logEntries.get(prevLogIndex - 1).getTerm();
+            }
+
+            List<RaftLogEntry> entries = new ArrayList<>();
+            for (int i = peerNextIndex; i <= logEntries.size(); i++) {
+                entries.add(logEntries.get(i - 1));
+            }
+
+            return new ReplicationData(prevLogIndex, prevLogTerm, entries, commitIndex);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Handle response from a peer after sending AppendEntries.
+     * On success: advance nextIndex/matchIndex, try to advance commitIndex.
+     * On failure: decrement nextIndex to backtrack.
+     */
+    public void handleAppendEntriesResponse(String peerId, boolean success, int term, int lastEntryIndex) {
+        lock.lock();
+        try {
+            // If peer has higher term, step down
+            if (term > currentTerm) {
+                stepDown(term);
+                return;
+            }
+
+            if (state != NodeState.LEADER) {
+                return;
+            }
+
+            if (success) {
+                // Update nextIndex and matchIndex for this peer
+                if (lastEntryIndex > 0) {
+                    nextIndex.put(peerId, lastEntryIndex + 1);
+                    matchIndex.put(peerId, lastEntryIndex);
+                    log.debug("[{}] Peer {} replicated up to index {}. nextIndex={}, matchIndex={}",
+                            nodeId, peerId, lastEntryIndex, lastEntryIndex + 1, lastEntryIndex);
+                }
+                advanceCommitIndex();
+            } else {
+                // Decrement nextIndex and retry on next heartbeat
+                int current = nextIndex.getOrDefault(peerId, 1);
+                nextIndex.put(peerId, Math.max(1, current - 1));
+                log.debug("[{}] Peer {} rejected AppendEntries. Decremented nextIndex to {}",
+                        nodeId, peerId, nextIndex.get(peerId));
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Find the highest N where a majority of servers have matchIndex >= N
+     * and log[N].term == currentTerm. Set commitIndex = N.
+     * (Raft paper Section 5.4.2 — safety guarantee)
+     */
+    private void advanceCommitIndex() {
+        // Must be called while holding lock
+        for (int n = logEntries.size(); n > commitIndex; n--) {
+            if (logEntries.get(n - 1).getTerm() != currentTerm) {
+                continue; // Only commit entries from current term
+            }
+
+            // Count how many servers have this entry (including leader)
+            int replicatedCount = 1; // leader always has it
+            for (String peer : peerIds) {
+                if (matchIndex.getOrDefault(peer, 0) >= n) {
+                    replicatedCount++;
+                }
+            }
+
+            int majority = (peerIds.size() + 1) / 2 + 1;
+            if (replicatedCount >= majority) {
+                log.info("[{}] Advancing commitIndex from {} to {} (replicated on {}/{})",
+                        nodeId, commitIndex, n, replicatedCount, peerIds.size() + 1);
+                commitIndex = n;
+                applyCommitted();
+                break;
+            }
+        }
+    }
+
+    /**
+     * Apply all committed but unapplied entries to the state machine.
+     */
+    private void applyCommitted() {
+        while (lastApplied < commitIndex) {
+            lastApplied++;
+            RaftLogEntry entry = logEntries.get(lastApplied - 1);
+            String result = stateMachine.apply(entry.getCommand());
+            log.info("[{}] Applied entry {}: '{}' -> {}", nodeId, lastApplied, entry.getCommand(), result);
         }
     }
 
@@ -196,13 +334,23 @@ public class RaftNode {
 
     /**
      * Called when this candidate wins the election.
+     * Initializes nextIndex and matchIndex for all peers (Raft paper Section 5.3).
      */
     public void becomeLeader() {
         lock.lock();
         try {
             state = NodeState.LEADER;
             currentLeaderId = nodeId;
-            log.info("[{}] *** BECAME LEADER for term {} ***", nodeId, currentTerm);
+
+            // Initialize leader volatile state
+            int lastIndex = logEntries.size();
+            for (String peer : peerIds) {
+                nextIndex.put(peer, lastIndex + 1);
+                matchIndex.put(peer, 0);
+            }
+
+            log.info("[{}] *** BECAME LEADER for term {} *** (nextIndex initialized to {})",
+                    nodeId, currentTerm, lastIndex + 1);
         } finally {
             lock.unlock();
         }
@@ -254,12 +402,17 @@ public class RaftNode {
     public String getVotedFor() { lock.lock(); try { return votedFor; } finally { lock.unlock(); } }
     public String getCurrentLeaderId() { lock.lock(); try { return currentLeaderId; } finally { lock.unlock(); } }
     public int getCommitIndex() { lock.lock(); try { return commitIndex; } finally { lock.unlock(); } }
+    public int getLastApplied() { lock.lock(); try { return lastApplied; } finally { lock.unlock(); } }
     public List<RaftLogEntry> getLogEntries() { lock.lock(); try { return new ArrayList<>(logEntries); } finally { lock.unlock(); } }
     public List<String> getPeerIds() { return peerIds; }
     public ReentrantLock getLock() { return lock; }
+    public StateMachine getStateMachine() { return stateMachine; }
+    public Map<String, Integer> getNextIndex() { lock.lock(); try { return new HashMap<>(nextIndex); } finally { lock.unlock(); } }
+    public Map<String, Integer> getMatchIndex() { lock.lock(); try { return new HashMap<>(matchIndex); } finally { lock.unlock(); } }
 
-    // ===== Inner Result Classes =====
+    // ===== Inner Result/Data Classes =====
 
     public record VoteResult(int term, boolean voteGranted) {}
     public record AppendResult(int term, boolean success) {}
+    public record ReplicationData(int prevLogIndex, int prevLogTerm, List<RaftLogEntry> entries, int leaderCommit) {}
 }
