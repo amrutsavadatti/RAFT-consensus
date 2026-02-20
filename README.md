@@ -2,6 +2,10 @@
 
 A distributed key-value store built with the RAFT consensus algorithm, using **Java 17**, **Spring Boot**, **gRPC**, and **Docker**.
 
+## Video Demo 
+
+[![Watch Demo](https://img.youtube.com/vi/O5GhTJy6ZoI/hqdefault.jpg)](https://youtu.be/O5GhTJy6ZoI)
+
 ## Architecture
 
 ```
