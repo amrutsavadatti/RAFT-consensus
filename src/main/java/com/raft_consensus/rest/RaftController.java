@@ -3,11 +3,14 @@ package com.raft_consensus.rest;
 import com.raft_consensus.core.RaftLogEntry;
 import com.raft_consensus.core.RaftNode;
 import com.raft_consensus.core.NodeState;
+import com.raft_consensus.core.RaftScheduler;
 import com.raft_consensus.config.RaftProperties;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * REST API to inspect the RAFT node's state.
@@ -20,10 +23,12 @@ public class RaftController {
 
     private final RaftNode raftNode;
     private final RaftProperties properties;
+    private final RaftScheduler scheduler;
 
-    public RaftController(RaftNode raftNode, RaftProperties properties) {
+    public RaftController(RaftNode raftNode, RaftProperties properties, RaftScheduler scheduler) {
         this.raftNode = raftNode;
         this.properties = properties;
+        this.scheduler = scheduler;
     }
 
     /**
@@ -45,6 +50,7 @@ public class RaftController {
         status.put("nextIndex", raftNode.getNextIndex());
         status.put("matchIndex", raftNode.getMatchIndex());
         status.put("peers", properties.getPeers());
+        status.put("electionTimer", scheduler.getElectionTimerInfo());
         return status;
     }
 
@@ -85,6 +91,21 @@ public class RaftController {
     @GetMapping("/store")
     public Map<String, String> getStore() {
         return raftNode.getStateMachine().getSnapshot();
+    }
+
+    /**
+     * GET /api/log
+     * Returns all log entries for this node — used by the frontend visualizer.
+     */
+    @GetMapping("/log")
+    public List<Map<String, Object>> getLog() {
+        return raftNode.getLogEntries().stream().map(e -> {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("index", e.getIndex());
+            m.put("term", e.getTerm());
+            m.put("command", e.getCommand());
+            return m;
+        }).collect(Collectors.toList());
     }
 
     /**

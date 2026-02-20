@@ -10,7 +10,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -31,8 +33,8 @@ public class RaftScheduler implements RaftGrpcService.ElectionTimerResetter {
     /** Timestamp of the last valid heartbeat or vote grant */
     private final AtomicLong lastHeartbeat = new AtomicLong(System.currentTimeMillis());
 
-    /** Current election timeout (randomized) */
-    private long electionTimeout;
+    /** Current election timeout (randomized). Volatile so REST threads can safely read it. */
+    private volatile long electionTimeout;
 
     public RaftScheduler(RaftNode raftNode, RaftGrpcClient grpcClient, RaftProperties properties) {
         this.raftNode = raftNode;
@@ -130,6 +132,30 @@ public class RaftScheduler implements RaftGrpcService.ElectionTimerResetter {
 
             raftNode.handleAppendEntriesResponse(peer, response.getSuccess(), response.getTerm(), lastEntryIndex);
         }
+    }
+
+    /**
+     * Returns the remaining time before this node starts an election.
+     * Called by the REST layer to feed the frontend countdown visualizer.
+     * Leaders have no countdown — they drive heartbeats instead.
+     */
+    public Map<String, Object> getElectionTimerInfo() {
+        Map<String, Object> info = new LinkedHashMap<>();
+        if (raftNode.getState() == NodeState.LEADER) {
+            info.put("active", false);
+            info.put("remaining", 0);
+            info.put("timeout", 0);
+            info.put("fraction", 1.0);
+            return info;
+        }
+        long elapsed   = System.currentTimeMillis() - lastHeartbeat.get();
+        long remaining = Math.max(0, electionTimeout - elapsed);
+        double fraction = electionTimeout > 0 ? (double) remaining / electionTimeout : 0.0;
+        info.put("active",    true);
+        info.put("remaining", remaining);
+        info.put("timeout",   electionTimeout);
+        info.put("fraction",  fraction);
+        return info;
     }
 
     /**

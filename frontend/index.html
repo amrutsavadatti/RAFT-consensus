@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RAFT Cluster Visualizer</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    /* Leader card glow pulse */
+    @keyframes leader-pulse {
+      0%   { box-shadow: 0 0 0 0   rgba(234,179,8,0.55); }
+      70%  { box-shadow: 0 0 0 12px rgba(234,179,8,0);    }
+      100% { box-shadow: 0 0 0 0   rgba(234,179,8,0);     }
+    }
+    .leader-pulse { animation: leader-pulse 1.8s ease-in-out infinite; }
+
+    /* Candidate badge blink */
+    @keyframes blink { 0%,100%{opacity:1} 50%{opacity:.45} }
+    .candidate-blink { animation: blink 0.9s ease-in-out infinite; }
+
+    /* Smooth log block entrance */
+    @keyframes pop-in { from{transform:scale(.6);opacity:0} to{transform:scale(1);opacity:1} }
+    .log-block { animation: pop-in 0.2s ease-out both; }
+
+    /* Poll flash */
+    @keyframes flash-green { 0%,100%{opacity:0} 30%{opacity:1} }
+    .flash { animation: flash-green 0.6s ease-out; }
+
+    /* Scrollbar styling */
+    ::-webkit-scrollbar { width: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #374151; border-radius: 9999px; }
+  </style>
+</head>
+
+<body class="bg-gray-950 text-gray-100 min-h-screen p-6" style="font-family:'SF Mono',ui-monospace,monospace">
+
+<div class="max-w-7xl mx-auto space-y-5">
+
+  <!-- ── Header ── -->
+  <div class="flex items-center justify-between">
+    <div>
+      <h1 class="text-xl font-bold tracking-tight text-white">RAFT Cluster Visualizer</h1>
+      <p class="text-xs text-gray-500 mt-0.5">4-node cluster · polling every 1.5 s</p>
+    </div>
+    <div class="flex items-center gap-2 text-xs text-gray-500">
+      <span id="poll-dot" class="inline-block w-2 h-2 rounded-full bg-gray-700 transition-colors duration-200"></span>
+      <span id="poll-ts">connecting…</span>
+    </div>
+  </div>
+
+  <!-- ── Node Cards ── -->
+  <div class="grid grid-cols-2 lg:grid-cols-4 gap-3" id="node-grid">
+    <!-- rendered by JS -->
+  </div>
+
+  <!-- ── Log Replication ── -->
+  <div class="bg-gray-900 rounded-2xl border border-gray-800 p-5">
+    <h2 class="text-xs font-semibold text-gray-500 uppercase tracking-widest mb-4">Log Replication</h2>
+    <div id="log-view" class="space-y-3">
+      <p class="text-gray-600 text-xs">No log entries yet.</p>
+    </div>
+    <!-- Term legend rendered by JS -->
+    <div id="term-legend" class="mt-4 flex flex-wrap gap-3"></div>
+  </div>
+
+  <!-- ── Bottom row ── -->
+  <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
+
+    <!-- KV Store -->
+    <div class="bg-gray-900 rounded-2xl border border-gray-800 p-5">
+      <h2 class="text-xs font-semibold text-gray-500 uppercase tracking-widest mb-4">KV Store <span id="kv-source" class="normal-case text-gray-700 ml-1"></span></h2>
+      <div id="kv-store">
+        <p class="text-gray-600 text-xs">Waiting for leader…</p>
+      </div>
+    </div>
+
+    <!-- Command Input -->
+    <div class="bg-gray-900 rounded-2xl border border-gray-800 p-5 space-y-4">
+      <h2 class="text-xs font-semibold text-gray-500 uppercase tracking-widest">Submit Command</h2>
+
+      <div class="space-y-2">
+        <input id="cmd-input" type="text" placeholder="SET key value"
+          class="w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-600
+                 focus:outline-none focus:border-yellow-500 focus:ring-1 focus:ring-yellow-500 transition-colors" />
+        <button id="cmd-btn"
+          class="w-full bg-yellow-500 hover:bg-yellow-400 active:bg-yellow-600 text-gray-900 font-bold text-sm
+                 rounded-lg py-2 transition-colors">
+          Send to Leader
+        </button>
+        <p id="cmd-result" class="text-xs min-h-[1.25rem]"></p>
+      </div>
+
+      <div class="space-y-1.5">
+        <p class="text-xs text-gray-600">Quick:</p>
+        <div class="flex flex-wrap gap-1.5">
+          <button onclick="quickCmd('SET counter 1')"    class="quick-btn">SET counter 1</button>
+          <button onclick="quickCmd('SET env prod')"     class="quick-btn">SET env prod</button>
+          <button onclick="quickCmd('DELETE counter')"   class="quick-btn">DELETE counter</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Event Feed -->
+    <div class="bg-gray-900 rounded-2xl border border-gray-800 p-5">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="text-xs font-semibold text-gray-500 uppercase tracking-widest">Event Feed</h2>
+        <button onclick="clearEvents()" class="text-xs text-gray-700 hover:text-gray-400 transition-colors">clear</button>
+      </div>
+      <div id="event-feed" class="space-y-1 max-h-56 overflow-y-auto text-xs">
+        <p class="text-gray-600">No events yet…</p>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<!-- Quick-btn Tailwind class applied via JS injection (CDN doesn't support @apply) -->
+<script>
+  document.querySelectorAll('.quick-btn').forEach(b => {
+    b.className = 'text-xs bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-gray-200 px-2 py-1 rounded transition-colors cursor-pointer';
+  });
+</script>
+
+<script>
+// ─────────────────────────────────────────────
+//  Configuration
+// ─────────────────────────────────────────────
+const NODES = [
+  { id: 'node1', port: 8081 },
+  { id: 'node2', port: 8082 },
+  { id: 'node3', port: 8083 },
+  { id: 'node4', port: 8084 },
+];
+
+const TERM_PALETTE = [
+  // [bg, text] pairs — cycles by term number
+  ['#2563eb','#bfdbfe'], // blue
+  ['#7c3aed','#ddd6fe'], // violet
+  ['#0d9488','#99f6e4'], // teal
+  ['#d97706','#fde68a'], // amber
+  ['#db2777','#fbcfe8'], // pink
+  ['#16a34a','#bbf7d0'], // green
+  ['#dc2626','#fecaca'], // red
+];
+
+function termPalette(term) {
+  return TERM_PALETTE[(term - 1) % TERM_PALETTE.length];
+}
+
+// ─────────────────────────────────────────────
+//  State
+// ─────────────────────────────────────────────
+let prevStates   = {};  // nodeId -> last polled status
+let nodeStatuses = {};  // nodeId -> current status (null = offline)
+let nodeLogs     = {};  // nodeId -> [{index,term,command}, …]
+let events       = [];  // [{msg, cls, time}]
+let timerState   = {};  // nodeId -> {active, remaining, timeout, pollTime}
+
+// ─────────────────────────────────────────────
+//  Network helpers
+// ─────────────────────────────────────────────
+async function fetchJson(url) {
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(1000) });
+    if (!r.ok) return null;
+    return r.json();
+  } catch { return null; }
+}
+
+// ─────────────────────────────────────────────
+//  Poll cycle
+// ─────────────────────────────────────────────
+async function poll() {
+  setPollDot('yellow');
+
+  // Fetch status + log for all nodes in parallel
+  const [statuses, logs] = await Promise.all([
+    Promise.all(NODES.map(n => fetchJson(`http://localhost:${n.port}/api/status`))),
+    Promise.all(NODES.map(n => fetchJson(`http://localhost:${n.port}/api/log`))),
+  ]);
+
+  NODES.forEach((n, i) => {
+    nodeStatuses[n.id] = statuses[i];
+    nodeLogs[n.id]     = logs[i] || [];
+    // Anchor the timer snapshot to now so the 80ms tick can interpolate between polls
+    const et = statuses[i]?.electionTimer;
+    if (!et) {
+      timerState[n.id] = null;
+    } else if (!et.active) {
+      timerState[n.id] = { active: false };
+    } else {
+      timerState[n.id] = { active: true, remaining: et.remaining, timeout: et.timeout, pollTime: Date.now() };
+    }
+  });
+
+  // Find leader port for KV store
+  let leaderPort = null;
+  let leaderId   = null;
+  NODES.forEach((n, i) => {
+    if (statuses[i]?.state === 'LEADER') { leaderPort = n.port; leaderId = n.id; }
+  });
+
+  const store = leaderPort ? await fetchJson(`http://localhost:${leaderPort}/api/store`) : null;
+
+  detectEvents();
+  renderNodeCards();
+  renderLogView();
+  renderKvStore(store, leaderId);
+
+  setPollDot('green');
+  setTimeout(() => setPollDot('off'), 500);
+  document.getElementById('poll-ts').textContent = `last update ${new Date().toLocaleTimeString()}`;
+}
+
+function setPollDot(state) {
+  const el = document.getElementById('poll-dot');
+  el.className = 'inline-block w-2 h-2 rounded-full transition-colors duration-200 ' + {
+    yellow: 'bg-yellow-400',
+    green:  'bg-green-400',
+    off:    'bg-gray-700',
+  }[state];
+}
+
+// ─────────────────────────────────────────────
+//  Event Detection
+// ─────────────────────────────────────────────
+function detectEvents() {
+  NODES.forEach(n => {
+    const curr = nodeStatuses[n.id];
+    const prev = prevStates[n.id];
+
+    if (!curr && prev)                            addEvent(`${n.id} went offline`,                        'red');
+    else if (curr && !prev)                       addEvent(`${n.id} online (term ${curr.currentTerm})`,   'green');
+    else if (curr && prev) {
+      if (curr.state !== prev.state)              addEvent(`${n.id}: ${prev.state} → ${curr.state} (term ${curr.currentTerm})`, stateColor(curr.state));
+      if (curr.currentTerm !== prev.currentTerm)  addEvent(`${n.id} term ${prev.currentTerm} → ${curr.currentTerm}`,            'yellow');
+      if (curr.commitIndex > prev.commitIndex)    addEvent(`${n.id} committed up to index ${curr.commitIndex}`,                 'blue');
+    }
+  });
+
+  prevStates = {};
+  NODES.forEach(n => { if (nodeStatuses[n.id]) prevStates[n.id] = { ...nodeStatuses[n.id] }; });
+}
+
+function stateColor(s) {
+  return { LEADER:'yellow', CANDIDATE:'orange', FOLLOWER:'gray' }[s] || 'gray';
+}
+
+function addEvent(msg, color) {
+  const cls = {
+    red:'text-red-400', green:'text-green-400', yellow:'text-yellow-400',
+    orange:'text-orange-400', blue:'text-blue-400', gray:'text-gray-400',
+  }[color] || 'text-gray-400';
+  events.unshift({ msg, cls, time: new Date().toLocaleTimeString() });
+  if (events.length > 60) events.pop();
+  renderEventFeed();
+}
+
+function clearEvents() { events = []; renderEventFeed(); }
+
+function renderEventFeed() {
+  const el = document.getElementById('event-feed');
+  if (!events.length) { el.innerHTML = '<p class="text-gray-600">No events yet…</p>'; return; }
+  el.innerHTML = events.map(e =>
+    `<div class="flex gap-2 leading-relaxed">
+       <span class="text-gray-700 shrink-0">${e.time}</span>
+       <span class="${e.cls}">${e.msg}</span>
+     </div>`
+  ).join('');
+}
+
+// ─────────────────────────────────────────────
+//  Node Cards
+// ─────────────────────────────────────────────
+function renderNodeCards() {
+  document.getElementById('node-grid').innerHTML = NODES.map(n => {
+    const s = nodeStatuses[n.id];
+    if (!s) return offlineCard(n.id);
+
+    const isLeader    = s.state === 'LEADER';
+    const isCandidate = s.state === 'CANDIDATE';
+
+    const borderColor = { LEADER:'border-yellow-500', CANDIDATE:'border-orange-500', FOLLOWER:'border-gray-700' }[s.state] || 'border-gray-800';
+    const pulseClass  = isLeader ? 'leader-pulse' : '';
+
+    const badgeBg = { LEADER:'bg-yellow-500 text-gray-900', CANDIDATE:'bg-orange-500 text-white', FOLLOWER:'bg-blue-700 text-white' }[s.state] || 'bg-gray-700 text-gray-300';
+    const badgeAnim = isCandidate ? 'candidate-blink' : '';
+
+    const matchRows = isLeader && s.matchIndex
+      ? Object.entries(s.matchIndex).map(([p, idx]) =>
+          `<div class="flex justify-between">
+             <span class="text-gray-600">${p}</span>
+             <span class="${idx > 0 ? 'text-green-400' : 'text-gray-600'} font-semibold">${idx}</span>
+           </div>`
+        ).join('')
+      : '';
+
+    return `
+      <div class="bg-gray-900 rounded-2xl border-2 ${borderColor} ${pulseClass} p-4 transition-all duration-300 flex flex-col gap-3">
+        <!-- Top row: name left, timer circle + badge right -->
+        <div class="flex items-start justify-between">
+          <div class="flex items-center gap-1.5 pt-1">
+            <span class="font-bold text-white">${s.nodeId}</span>
+          </div>
+          <div class="flex flex-col items-center gap-1">
+            <!-- Election countdown circle (r=16, circumference≈100.53) -->
+            <svg width="44" height="44" viewBox="0 0 44 44">
+              <title>Election timeout countdown</title>
+              <!-- Track -->
+              <circle cx="22" cy="22" r="16" fill="none" stroke="#1f2937" stroke-width="3.5"/>
+              <!-- Arc — driven by tickTimers() every 80 ms -->
+              <circle id="timer-arc-${s.nodeId}"
+                      cx="22" cy="22" r="16" fill="none"
+                      stroke="#3b82f6" stroke-width="3.5"
+                      stroke-dasharray="${CIRCUM.toFixed(2)}"
+                      stroke-dashoffset="0"
+                      stroke-linecap="round"
+                      transform="rotate(-90 22 22)"
+                      style="transition:stroke-dashoffset 0.08s linear,stroke 0.2s ease"/>
+              <!-- Remaining seconds label -->
+              <text id="timer-label-${s.nodeId}"
+                    x="22" y="27" text-anchor="middle"
+                    font-size="9" font-family="monospace" fill="#3b82f6">—</text>
+            </svg>
+            <!-- State badge -->
+            <span class="text-xs font-bold px-2 py-0.5 rounded-full ${badgeBg} ${badgeAnim}">${s.state}</span>
+          </div>
+        </div>
+
+        <!-- Stats grid -->
+        <div class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
+          <div class="flex justify-between"><span class="text-gray-500">Term</span>    <span class="text-white font-semibold">${s.currentTerm}</span></div>
+          <div class="flex justify-between"><span class="text-gray-500">Commit</span>  <span class="text-white font-semibold">${s.commitIndex}</span></div>
+          <div class="flex justify-between"><span class="text-gray-500">Log</span>     <span class="text-white font-semibold">${s.logSize}</span></div>
+          <div class="flex justify-between"><span class="text-gray-500">Applied</span> <span class="text-white font-semibold">${s.lastApplied}</span></div>
+          <div class="col-span-2 flex justify-between">
+            <span class="text-gray-500">Leader</span>
+            <span class="${s.leaderId === s.nodeId ? 'text-yellow-400' : 'text-gray-300'} font-semibold">${s.leaderId || '—'}</span>
+          </div>
+          ${s.votedFor ? `<div class="col-span-2 flex justify-between"><span class="text-gray-500">Voted</span><span class="text-purple-300 font-semibold">${s.votedFor}</span></div>` : ''}
+        </div>
+
+        <!-- matchIndex (leader only) -->
+        ${matchRows ? `
+          <div class="border-t border-gray-800 pt-2 space-y-0.5 text-xs">
+            <p class="text-gray-600 mb-1">matchIndex</p>
+            ${matchRows}
+          </div>` : ''}
+      </div>`;
+  }).join('');
+}
+
+function offlineCard(id) {
+  return `
+    <div class="bg-gray-900 rounded-2xl border-2 border-gray-800 opacity-40 p-4 flex flex-col gap-3">
+      <div class="flex items-start justify-between">
+        <span class="font-bold text-gray-400 pt-1">${id}</span>
+        <div class="flex flex-col items-center gap-1">
+          <svg width="44" height="44" viewBox="0 0 44 44">
+            <circle cx="22" cy="22" r="16" fill="none" stroke="#1f2937" stroke-width="3.5"/>
+            <circle id="timer-arc-${id}" cx="22" cy="22" r="16" fill="none"
+                    stroke="#374151" stroke-width="3.5"
+                    stroke-dasharray="${CIRCUM.toFixed(2)}" stroke-dashoffset="${CIRCUM.toFixed(2)}"
+                    stroke-linecap="round" transform="rotate(-90 22 22)"/>
+            <text id="timer-label-${id}" x="22" y="27" text-anchor="middle"
+                  font-size="9" font-family="monospace" fill="#374151"></text>
+          </svg>
+          <span class="text-xs font-bold px-2 py-0.5 rounded-full bg-gray-700 text-gray-400">OFFLINE</span>
+        </div>
+      </div>
+      <p class="text-gray-600 text-xs">Unreachable</p>
+    </div>`;
+}
+
+// ─────────────────────────────────────────────
+//  Log Replication View
+// ─────────────────────────────────────────────
+function renderLogView() {
+  const container = document.getElementById('log-view');
+  const legend    = document.getElementById('term-legend');
+
+  // Gather all unique terms seen across all nodes
+  const allTerms = new Set();
+  NODES.forEach(n => (nodeLogs[n.id] || []).forEach(e => allTerms.add(e.term)));
+
+  const maxIndex = Math.max(0, ...NODES.flatMap(n => (nodeLogs[n.id] || []).map(e => e.index)));
+
+  if (maxIndex === 0) {
+    container.innerHTML = '<p class="text-gray-600 text-xs">No log entries yet. Submit a command to the leader.</p>';
+    legend.innerHTML = '';
+    return;
+  }
+
+  // Build a lookup: nodeId -> Map(index -> entry)
+  const entryMaps = {};
+  NODES.forEach(n => {
+    entryMaps[n.id] = {};
+    (nodeLogs[n.id] || []).forEach(e => { entryMaps[n.id][e.index] = e; });
+  });
+
+  container.innerHTML = NODES.map(n => {
+    const s      = nodeStatuses[n.id];
+    const eMap   = entryMaps[n.id];
+    const commit = s?.commitIndex ?? 0;
+    const isLeader = s?.state === 'LEADER';
+
+    if (!s) {
+      return `<div class="flex items-center gap-3">
+                <span class="text-gray-700 text-xs w-14 shrink-0">${n.id}</span>
+                <span class="text-xs text-gray-700 italic">offline</span>
+              </div>`;
+    }
+
+    const blocks = [];
+    for (let i = 1; i <= maxIndex; i++) {
+      const entry     = eMap[i];
+      const committed = entry && i <= commit;
+      const [bg, fg]  = entry ? termPalette(entry.term) : ['#1f2937','#4b5563'];
+      const ring      = committed ? '2px solid #4ade80' : 'none';
+      const tooltip   = entry ? `idx ${i} · term ${entry.term} · ${entry.command}` : `idx ${i} · missing`;
+
+      blocks.push(
+        `<div class="log-block relative group w-7 h-7 rounded flex items-center justify-center text-xs font-bold cursor-default select-none"
+              style="background:${bg};color:${fg};outline:${ring};outline-offset:-2px"
+              title="${tooltip}">
+           ${i}
+           <div class="absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 px-2 py-1 bg-gray-800 border border-gray-700
+                       text-gray-200 text-xs rounded whitespace-nowrap opacity-0 group-hover:opacity-100
+                       pointer-events-none z-20 transition-opacity duration-150">
+             ${tooltip}
+           </div>
+         </div>`
+      );
+    }
+
+    // Gap blocks for entries this node doesn't have yet
+    for (let i = (nodeLogs[n.id]?.length || 0) + 1; i <= maxIndex; i++) {
+      // already handled above (entry = undefined → gray)
+    }
+
+    const nameColor = isLeader ? 'text-yellow-400 font-semibold' : 'text-gray-500';
+
+    return `
+      <div class="flex items-center gap-3">
+        <span class="text-xs w-14 shrink-0 ${nameColor}">${n.id}</span>
+        <div class="flex gap-1 flex-wrap">${blocks.join('')}</div>
+        <span class="text-xs text-gray-600 ml-1 shrink-0">${nodeLogs[n.id]?.length || 0}/${commit}</span>
+      </div>`;
+  }).join('');
+
+  // Term legend
+  if (allTerms.size > 0) {
+    legend.innerHTML = '<span class="text-xs text-gray-600 mr-2">Terms:</span>' +
+      [...allTerms].sort((a,b)=>a-b).map(t => {
+        const [bg, fg] = termPalette(t);
+        return `<span class="text-xs px-2 py-0.5 rounded font-semibold" style="background:${bg};color:${fg}">term ${t}</span>`;
+      }).join('') +
+      '<span class="text-xs ml-3 text-gray-600">green ring = committed</span>';
+  } else {
+    legend.innerHTML = '';
+  }
+}
+
+// ─────────────────────────────────────────────
+//  KV Store
+// ─────────────────────────────────────────────
+function renderKvStore(store, leaderId) {
+  const el  = document.getElementById('kv-store');
+  const src = document.getElementById('kv-source');
+
+  src.textContent = leaderId ? `(from ${leaderId})` : '';
+
+  if (!store) {
+    el.innerHTML = '<p class="text-gray-600 text-xs">Waiting for leader…</p>';
+    return;
+  }
+
+  const entries = Object.entries(store);
+  if (!entries.length) {
+    el.innerHTML = '<p class="text-gray-600 text-xs">Store is empty.</p>';
+    return;
+  }
+
+  el.innerHTML = `
+    <table class="w-full text-xs border-collapse">
+      <thead>
+        <tr class="border-b border-gray-800">
+          <th class="text-left pb-2 text-gray-500 font-normal">key</th>
+          <th class="text-left pb-2 text-gray-500 font-normal">value</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-gray-800/60">
+        ${entries.map(([k, v]) =>
+          `<tr>
+             <td class="py-1.5 pr-4 text-blue-300 font-semibold">${escHtml(k)}</td>
+             <td class="py-1.5 text-green-300">${escHtml(v)}</td>
+           </tr>`
+        ).join('')}
+      </tbody>
+    </table>`;
+}
+
+function escHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+// ─────────────────────────────────────────────
+//  Command Submission
+// ─────────────────────────────────────────────
+function findLeaderPort() {
+  for (const n of NODES) {
+    if (nodeStatuses[n.id]?.state === 'LEADER') return n.port;
+  }
+  return null;
+}
+
+async function submitCommand(cmd) {
+  const resultEl = document.getElementById('cmd-result');
+  const port     = findLeaderPort();
+
+  if (!port) {
+    setResult('No leader found — cluster may be electing.', 'text-red-400');
+    return;
+  }
+
+  try {
+    const res  = await fetch(`http://localhost:${port}/api/command`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: cmd }),
+    });
+    const data = await res.json();
+    if (data.success) {
+      setResult(`✓ Accepted at index ${data.index} (term ${data.term})`, 'text-green-400');
+      addEvent(`"${cmd}" → index ${data.index}`, 'green');
+    } else {
+      setResult(`✗ ${data.error}${data.leaderId ? ` (leader: ${data.leaderId})` : ''}`, 'text-red-400');
+    }
+  } catch {
+    setResult('Request failed.', 'text-red-400');
+  }
+}
+
+function setResult(msg, cls) {
+  const el = document.getElementById('cmd-result');
+  el.textContent = msg;
+  el.className   = `text-xs min-h-[1.25rem] ${cls}`;
+  setTimeout(() => { el.textContent = ''; }, 5000);
+}
+
+document.getElementById('cmd-btn').addEventListener('click', () => {
+  const cmd = document.getElementById('cmd-input').value.trim();
+  if (cmd) submitCommand(cmd);
+});
+
+document.getElementById('cmd-input').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    const cmd = e.target.value.trim();
+    if (cmd) submitCommand(cmd);
+  }
+});
+
+function quickCmd(cmd) {
+  document.getElementById('cmd-input').value = cmd;
+  submitCommand(cmd);
+}
+
+// ─────────────────────────────────────────────
+//  Election Countdown Tick  (80 ms — smooth arc)
+// ─────────────────────────────────────────────
+// r = 16  →  circumference = 2π × 16 ≈ 100.53
+const CIRCUM = 2 * Math.PI * 16;
+
+function tickTimers() {
+  NODES.forEach(n => {
+    const arcEl   = document.getElementById(`timer-arc-${n.id}`);
+    const labelEl = document.getElementById(`timer-label-${n.id}`);
+    if (!arcEl || !labelEl) return;
+
+    const t         = timerState[n.id];
+    const nodeState = nodeStatuses[n.id]?.state;
+
+    // ── Offline ──
+    if (!nodeStatuses[n.id]) {
+      arcEl.setAttribute('stroke-dashoffset', CIRCUM.toFixed(2));
+      arcEl.setAttribute('stroke', '#374151');
+      labelEl.textContent = '';
+      return;
+    }
+
+    // ── Leader: full steady green ring ──
+    if (nodeState === 'LEADER') {
+      arcEl.setAttribute('stroke-dashoffset', '0');
+      arcEl.setAttribute('stroke', '#22c55e');
+      labelEl.textContent = '♛';
+      labelEl.setAttribute('fill', '#22c55e');
+      return;
+    }
+
+    // ── No data yet ──
+    if (!t?.active) {
+      arcEl.setAttribute('stroke-dashoffset', (CIRCUM * 0.5).toFixed(2));
+      arcEl.setAttribute('stroke', '#6b7280');
+      labelEl.textContent = '—';
+      labelEl.setAttribute('fill', '#6b7280');
+      return;
+    }
+
+    // ── Follower / Candidate: interpolate since last poll ──
+    const localElapsed   = Date.now() - t.pollTime;
+    const localRemaining = Math.max(0, t.remaining - localElapsed);
+    const fraction       = localRemaining / t.timeout;
+    const offset         = CIRCUM * (1 - fraction);
+
+    // Blue → amber → red as deadline approaches
+    const color = fraction < 0.20 ? '#ef4444'
+                : fraction < 0.45 ? '#f59e0b'
+                :                   '#3b82f6';
+
+    arcEl.setAttribute('stroke-dashoffset', offset.toFixed(2));
+    arcEl.setAttribute('stroke', color);
+    labelEl.setAttribute('fill', color);
+    // Show remaining seconds with 1 decimal
+    labelEl.textContent = (localRemaining / 1000).toFixed(1);
+  });
+}
+
+// ─────────────────────────────────────────────
+//  Boot
+// ─────────────────────────────────────────────
+poll();
+setInterval(poll, 1500);
+setInterval(tickTimers, 80);
+</script>
+</body>
+</html>

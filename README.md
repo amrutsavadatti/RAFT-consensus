@@ -75,6 +75,30 @@ curl -X POST http://localhost:808Y/api/command \
 
 ## Testing Fault Tolerance
 
+### Unit Tests
+
+Fault tolerance properties are verified by `RaftFaultToleranceTest` — 11 JUnit 5 tests that run directly against `RaftNode` (no Spring context, no Docker required, completes in ~60ms).
+
+```bash
+./mvnw test -Dtest=RaftFaultToleranceTest
+```
+
+| # | Test | RAFT Property Verified |
+|---|------|------------------------|
+| 1 | `testLeaderStepsDownOnHigherTerm` | Leader reverts to FOLLOWER immediately on seeing a higher term |
+| 2 | `testElectionWinWithMajority` | Candidate becomes LEADER only after collecting a majority of votes |
+| 3 | `testCommitRequiresMajority` | Entry is committed only once a majority of nodes acknowledge it |
+| 4 | `testOldLeaderCannotAcceptCommandsAfterStepDown` | Demoted leader rejects client writes |
+| 5 | `testFollowerCatchesUpAfterMissingEntries` | Offline node receives and applies all missing log entries on reconnect |
+| 6 | `testLogConflictResolution` | Follower's conflicting entries are overwritten by the leader's correct entries |
+| 7 | `testVoteDeniedStaleTerm` | Vote rejected when candidate's term is older than the voter's |
+| 8 | `testVoteDeniedStaleLog` | Vote rejected when candidate's log is less up-to-date (§5.4 safety) |
+| 9 | `testSplitBrainPrevention` | Isolated leader cannot commit; steps down on first heartbeat from new leader |
+| 10 | `testOldLeaderCatchesUpAfterRejoining` | Rejoining ex-leader catches up via the new leader's AppendEntries |
+| 11 | `testTermMonotonicallyIncreases` | Term number only ever increases across elections and step-downs |
+
+### Manual / Docker Testing
+
 ```bash
 # Kill the leader
 docker stop raft-node1
@@ -94,32 +118,59 @@ docker start raft-node1
 curl localhost:8081/api/store
 ```
 
+## Frontend Visualization
+
+Open **http://localhost:3000** after starting the cluster.
+
+```bash
+docker-compose up --build
+# then visit http://localhost:3000
+```
+
+The dashboard polls all four nodes every 1.5 s and shows:
+
+| Panel | What it shows |
+|-------|---------------|
+| **Node Cards** | State badge (LEADER / FOLLOWER / CANDIDATE / OFFLINE), term, commit index, log size, leader ID, voted-for, and matchIndex (leader only). The leader card glows and pulses. |
+| **Log Replication** | Per-node log blocks coloured by term; green ring = committed. Hover a block to see the command. |
+| **KV Store** | Live key-value snapshot read from the leader's `/api/store`. |
+| **Submit Command** | Text input + quick buttons that POST to the leader automatically. |
+| **Event Feed** | Detected state changes between polls (role transitions, term bumps, new commits, nodes going offline/online). |
+
 ## Project Structure
 
 ```
-src/main/
-├── proto/
-│   └── raft.proto                  # gRPC service + message definitions
-├── java/com/raft/
-│   ├── RaftApplication.java        # Spring Boot entry point
-│   ├── config/
-│   │   ├── RaftConfig.java         # Bean wiring
-│   │   └── RaftProperties.java     # Configuration properties
-│   ├── core/
-│   │   ├── NodeState.java          # FOLLOWER | CANDIDATE | LEADER
-│   │   ├── RaftLogEntry.java       # Log entry POJO
-│   │   ├── RaftNode.java           # Core RAFT algorithm (framework-agnostic)
-│   │   ├── RaftScheduler.java      # Election & heartbeat timers
-│   │   └── StateMachine.java       # In-memory key-value state machine
-│   ├── grpc/
-│   │   ├── server/
-│   │   │   └── RaftGrpcService.java # Handles incoming RPCs
-│   │   └── client/
-│   │       └── RaftGrpcClient.java  # Sends RPCs to peers
-│   └── rest/
-│       └── RaftController.java      # REST API for status/health
-└── resources/
-    └── application.yml              # Config (overridden by env vars)
+├── frontend/
+│   ├── index.html                      # Tailwind + vanilla JS visualizer (Phase 5)
+│   └── nginx.conf                      # Served on port 3000 via nginx
+├── src/
+│   ├── main/
+│   │   ├── proto/
+│   │   │   └── raft.proto              # gRPC service + message definitions
+│   │   ├── java/com/raft/
+│   │   │   ├── RaftApplication.java    # Spring Boot entry point
+│   │   │   ├── config/
+│   │   │   │   ├── RaftConfig.java     # Bean wiring
+│   │   │   │   └── RaftProperties.java # Configuration properties
+│   │   │   ├── core/
+│   │   │   │   ├── NodeState.java      # FOLLOWER | CANDIDATE | LEADER
+│   │   │   │   ├── RaftLogEntry.java   # Log entry POJO
+│   │   │   │   ├── RaftNode.java       # Core RAFT algorithm (framework-agnostic)
+│   │   │   │   ├── RaftScheduler.java  # Election & heartbeat timers
+│   │   │   │   └── StateMachine.java   # In-memory key-value state machine
+│   │   │   ├── grpc/
+│   │   │   │   ├── server/
+│   │   │   │   │   └── RaftGrpcService.java  # Handles incoming RPCs
+│   │   │   │   └── client/
+│   │   │   │       └── RaftGrpcClient.java   # Sends RPCs to peers
+│   │   │   └── rest/
+│   │   │       └── RaftController.java # REST API (status, store, log, command, health)
+│   │   └── resources/
+│   │       └── application.yml         # Config (overridden by env vars)
+│   └── test/
+│       └── java/com/raft_consensus/core/
+│           └── RaftFaultToleranceTest.java   # 11 fault tolerance unit tests (Phase 4)
+└── docker-compose.yml                  # 4 RAFT nodes + frontend nginx service
 ```
 
 ## Phases
@@ -127,5 +178,5 @@ src/main/
 - [x] Phase 1: Spring Boot + gRPC skeleton with Docker
 - [x] Phase 2: Leader election (terms, voting, heartbeats)
 - [x] Phase 3: Log replication
-- [ ] Phase 4: Fault tolerance testing
-- [ ] Phase 5: Frontend visualization
+- [x] Phase 4: Fault tolerance testing
+- [x] Phase 5: Frontend visualization
