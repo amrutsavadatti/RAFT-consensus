@@ -22,9 +22,9 @@
     @keyframes pop-in { from{transform:scale(.6);opacity:0} to{transform:scale(1);opacity:1} }
     .log-block { animation: pop-in 0.2s ease-out both; }
 
-    /* Poll flash */
-    @keyframes flash-green { 0%,100%{opacity:0} 30%{opacity:1} }
-    .flash { animation: flash-green 0.6s ease-out; }
+    /* WebSocket dot pulse */
+    @keyframes ws-pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
+    .ws-live { animation: ws-pulse 2s ease-in-out infinite; }
 
     /* Scrollbar styling */
     ::-webkit-scrollbar { width: 4px; }
@@ -41,11 +41,12 @@
   <div class="flex items-center justify-between">
     <div>
       <h1 class="text-xl font-bold tracking-tight text-white">RAFT Cluster Visualizer</h1>
-      <p class="text-xs text-gray-500 mt-0.5">4-node cluster · polling every 1.5 s</p>
+      <p class="text-xs text-gray-500 mt-0.5">4-node cluster · live WebSocket</p>
     </div>
-    <div class="flex items-center gap-2 text-xs text-gray-500">
-      <span id="poll-dot" class="inline-block w-2 h-2 rounded-full bg-gray-700 transition-colors duration-200"></span>
-      <span id="poll-ts">connecting…</span>
+    <!-- Connection status: one dot per node -->
+    <div class="flex items-center gap-3 text-xs text-gray-500">
+      <span id="ws-status-row" class="flex items-center gap-2"></span>
+      <span id="last-update" class="text-gray-600"></span>
     </div>
   </div>
 
@@ -60,7 +61,6 @@
     <div id="log-view" class="space-y-3">
       <p class="text-gray-600 text-xs">No log entries yet.</p>
     </div>
-    <!-- Term legend rendered by JS -->
     <div id="term-legend" class="mt-4 flex flex-wrap gap-3"></div>
   </div>
 
@@ -69,7 +69,9 @@
 
     <!-- KV Store -->
     <div class="bg-gray-900 rounded-2xl border border-gray-800 p-5">
-      <h2 class="text-xs font-semibold text-gray-500 uppercase tracking-widest mb-4">KV Store <span id="kv-source" class="normal-case text-gray-700 ml-1"></span></h2>
+      <h2 class="text-xs font-semibold text-gray-500 uppercase tracking-widest mb-4">
+        KV Store <span id="kv-source" class="normal-case text-gray-700 ml-1"></span>
+      </h2>
       <div id="kv-store">
         <p class="text-gray-600 text-xs">Waiting for leader…</p>
       </div>
@@ -134,7 +136,6 @@ const NODES = [
 ];
 
 const TERM_PALETTE = [
-  // [bg, text] pairs — cycles by term number
   ['#2563eb','#bfdbfe'], // blue
   ['#7c3aed','#ddd6fe'], // violet
   ['#0d9488','#99f6e4'], // teal
@@ -151,98 +152,195 @@ function termPalette(term) {
 // ─────────────────────────────────────────────
 //  State
 // ─────────────────────────────────────────────
-let prevStates   = {};  // nodeId -> last polled status
-let nodeStatuses = {};  // nodeId -> current status (null = offline)
-let nodeLogs     = {};  // nodeId -> [{index,term,command}, …]
-let events       = [];  // [{msg, cls, time}]
-let timerState   = {};  // nodeId -> {active, remaining, timeout, pollTime}
+let nodeStatuses  = {};   // nodeId -> latest WS payload (null = offline)
+let nodeLogs      = {};   // nodeId -> [{index,term,command}, …]
+let events        = [];   // [{msg, cls, time}]
+let timerState    = {};   // nodeId -> {active, remaining, timeout, pollTime}
+let wsConnStatus  = {};   // nodeId -> 'connecting' | 'connected' | 'disconnected'
+let nodeWs        = {};   // nodeId -> WebSocket instance
+let lastLogKey    = '';   // fingerprint of log state — only re-render on change
+let lastCardKey   = '';   // fingerprint of card state — only re-render on change
+
+const CIRCUM = 2 * Math.PI * 16; // r=16 → circumference ≈ 100.53
 
 // ─────────────────────────────────────────────
-//  Network helpers
+//  WebSocket — one connection per node
 // ─────────────────────────────────────────────
-async function fetchJson(url) {
+const RECONNECT_DELAY_MS = 2000;
+
+function connectNode(node) {
+  wsConnStatus[node.id] = 'connecting';
+  updateWsStatusRow();
+
+  let ws;
   try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(1000) });
-    if (!r.ok) return null;
-    return r.json();
-  } catch { return null; }
-}
+    ws = new WebSocket(`ws://localhost:${node.port}/ws/state`);
+  } catch (e) {
+    scheduleReconnect(node);
+    return;
+  }
+  nodeWs[node.id] = ws;
 
-// ─────────────────────────────────────────────
-//  Poll cycle
-// ─────────────────────────────────────────────
-async function poll() {
-  setPollDot('yellow');
+  ws.onopen = () => {
+    wsConnStatus[node.id] = 'connected';
+    updateWsStatusRow();
+  };
 
-  // Fetch status + log for all nodes in parallel
-  const [statuses, logs] = await Promise.all([
-    Promise.all(NODES.map(n => fetchJson(`http://localhost:${n.port}/api/status`))),
-    Promise.all(NODES.map(n => fetchJson(`http://localhost:${n.port}/api/log`))),
-  ]);
-
-  NODES.forEach((n, i) => {
-    nodeStatuses[n.id] = statuses[i];
-    nodeLogs[n.id]     = logs[i] || [];
-    // Anchor the timer snapshot to now so the 80ms tick can interpolate between polls
-    const et = statuses[i]?.electionTimer;
-    if (!et) {
-      timerState[n.id] = null;
-    } else if (!et.active) {
-      timerState[n.id] = { active: false };
-    } else {
-      timerState[n.id] = { active: true, remaining: et.remaining, timeout: et.timeout, pollTime: Date.now() };
+  ws.onmessage = (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      handleNodeUpdate(node.id, data);
+    } catch (e) {
+      // ignore malformed frames
     }
-  });
+  };
 
-  // Find leader port for KV store
-  let leaderPort = null;
-  let leaderId   = null;
-  NODES.forEach((n, i) => {
-    if (statuses[i]?.state === 'LEADER') { leaderPort = n.port; leaderId = n.id; }
-  });
+  ws.onclose = () => {
+    const wasOnline = nodeStatuses[node.id] !== null && nodeStatuses[node.id] !== undefined;
+    if (wasOnline) addEvent(`${node.id} went offline`, 'red');
 
-  const store = leaderPort ? await fetchJson(`http://localhost:${leaderPort}/api/store`) : null;
+    nodeStatuses[node.id] = null;
+    nodeLogs[node.id]     = [];
+    timerState[node.id]   = null;
+    wsConnStatus[node.id] = 'disconnected';
 
-  detectEvents();
-  renderNodeCards();
-  renderLogView();
-  renderKvStore(store, leaderId);
-
-  setPollDot('green');
-  setTimeout(() => setPollDot('off'), 500);
-  document.getElementById('poll-ts').textContent = `last update ${new Date().toLocaleTimeString()}`;
-}
-
-function setPollDot(state) {
-  const el = document.getElementById('poll-dot');
-  el.className = 'inline-block w-2 h-2 rounded-full transition-colors duration-200 ' + {
-    yellow: 'bg-yellow-400',
-    green:  'bg-green-400',
-    off:    'bg-gray-700',
-  }[state];
-}
-
-// ─────────────────────────────────────────────
-//  Event Detection
-// ─────────────────────────────────────────────
-function detectEvents() {
-  NODES.forEach(n => {
-    const curr = nodeStatuses[n.id];
-    const prev = prevStates[n.id];
-
-    if (!curr && prev)                            addEvent(`${n.id} went offline`,                        'red');
-    else if (curr && !prev)                       addEvent(`${n.id} online (term ${curr.currentTerm})`,   'green');
-    else if (curr && prev) {
-      if (curr.state !== prev.state)              addEvent(`${n.id}: ${prev.state} → ${curr.state} (term ${curr.currentTerm})`, stateColor(curr.state));
-      if (curr.currentTerm !== prev.currentTerm)  addEvent(`${n.id} term ${prev.currentTerm} → ${curr.currentTerm}`,            'yellow');
-      if (curr.commitIndex > prev.commitIndex)    addEvent(`${n.id} committed up to index ${curr.commitIndex}`,                 'blue');
+    const offlineCardKey = getCardStateKey();
+    if (offlineCardKey !== lastCardKey) {
+      lastCardKey = offlineCardKey;
+      renderNodeCards();
     }
-  });
 
-  prevStates = {};
-  NODES.forEach(n => { if (nodeStatuses[n.id]) prevStates[n.id] = { ...nodeStatuses[n.id] }; });
+    const offlineLogKey = getLogStateKey();
+    if (offlineLogKey !== lastLogKey) {
+      lastLogKey = offlineLogKey;
+      renderLogView();
+    }
+
+    renderKvStore();
+    updateWsStatusRow();
+    scheduleReconnect(node);
+  };
+
+  ws.onerror = () => {
+    // onclose will fire right after — handle everything there
+    wsConnStatus[node.id] = 'disconnected';
+  };
 }
 
+function scheduleReconnect(node) {
+  setTimeout(() => {
+    // Only reconnect if there's no live socket already
+    const existing = nodeWs[node.id];
+    if (!existing || existing.readyState === WebSocket.CLOSED || existing.readyState === WebSocket.CLOSING) {
+      connectNode(node);
+    }
+  }, RECONNECT_DELAY_MS);
+}
+
+// ─────────────────────────────────────────────
+//  Helpers
+// ─────────────────────────────────────────────
+
+// Returns a fingerprint of the visible card data (role, term, commit, leader, etc).
+// Node cards only re-render when this changes — not on every WS heartbeat.
+function getCardStateKey() {
+  return NODES.map(n => {
+    const s = nodeStatuses[n.id];
+    if (!s) return `${n.id}:offline`;
+    return [n.id, s.state, s.currentTerm, s.commitIndex, s.lastApplied,
+            s.votedFor ?? '', s.leaderId ?? '',
+            JSON.stringify(s.matchIndex)].join(':');
+  }).join('|');
+}
+
+// Returns a cheap string fingerprint of log state across all nodes.
+// Log replication view only re-renders when this changes.
+function getLogStateKey() {
+  return NODES.map(n => {
+    const online  = nodeStatuses[n.id] ? '1' : '0';
+    const logLen  = (nodeLogs[n.id] || []).length;
+    const commit  = nodeStatuses[n.id]?.commitIndex ?? -1;
+    return `${online}:${logLen}:${commit}`;
+  }).join('|');
+}
+
+// ─────────────────────────────────────────────
+//  Per-node state update handler
+// ─────────────────────────────────────────────
+function handleNodeUpdate(nodeId, data) {
+  const prev = nodeStatuses[nodeId];
+
+  // ── Event detection ──────────────────────────────────────────────
+  if (!prev) {
+    addEvent(`${nodeId} online (term ${data.currentTerm})`, 'green');
+  } else {
+    if (data.state !== prev.state)
+      addEvent(`${nodeId}: ${prev.state} → ${data.state} (term ${data.currentTerm})`, stateColor(data.state));
+    if (data.currentTerm !== prev.currentTerm)
+      addEvent(`${nodeId} term ${prev.currentTerm} → ${data.currentTerm}`, 'yellow');
+    if (data.commitIndex > prev.commitIndex)
+      addEvent(`${nodeId} committed up to index ${data.commitIndex}`, 'blue');
+  }
+
+  // ── Update local state ───────────────────────────────────────────
+  nodeStatuses[nodeId] = data;
+  nodeLogs[nodeId]     = data.log || [];
+
+  // Timer state updated on every message — tickTimers reads this directly
+  const et = data.electionTimer;
+  if (!et || !et.active) {
+    timerState[nodeId] = { active: false };
+  } else {
+    timerState[nodeId] = { active: true, remaining: et.remaining, timeout: et.timeout, pollTime: Date.now() };
+  }
+
+  // ── Re-render ────────────────────────────────────────────────────
+  // Cards: only rebuild DOM when role/term/commit/leader actually changed.
+  const newCardKey = getCardStateKey();
+  if (newCardKey !== lastCardKey) {
+    lastCardKey = newCardKey;
+    renderNodeCards();
+  }
+
+  // Log view: only re-render when log contents or commit index actually changed
+  const newLogKey = getLogStateKey();
+  if (newLogKey !== lastLogKey) {
+    lastLogKey = newLogKey;
+    renderLogView();
+  }
+
+  renderKvStore();
+  updateTimestamp();
+}
+
+// ─────────────────────────────────────────────
+//  Connection status row (header)
+// ─────────────────────────────────────────────
+function updateWsStatusRow() {
+  const row = document.getElementById('ws-status-row');
+  if (!row) return;
+  row.innerHTML = NODES.map(n => {
+    const st = wsConnStatus[n.id] || 'disconnected';
+    const [dotColor, dotClass] = st === 'connected'
+      ? ['bg-green-400', 'ws-live']
+      : st === 'connecting'
+      ? ['bg-yellow-400', '']
+      : ['bg-red-500', ''];
+    return `<span class="flex items-center gap-1">
+              <span class="inline-block w-1.5 h-1.5 rounded-full ${dotColor} ${dotClass}"></span>
+              <span class="text-gray-600">${n.id}</span>
+            </span>`;
+  }).join('');
+}
+
+function updateTimestamp() {
+  const el = document.getElementById('last-update');
+  if (el) el.textContent = new Date().toLocaleTimeString();
+}
+
+// ─────────────────────────────────────────────
+//  Event Feed
+// ─────────────────────────────────────────────
 function stateColor(s) {
   return { LEADER:'yellow', CANDIDATE:'orange', FOLLOWER:'gray' }[s] || 'gray';
 }
@@ -273,6 +371,32 @@ function renderEventFeed() {
 // ─────────────────────────────────────────────
 //  Node Cards
 // ─────────────────────────────────────────────
+
+// Seed arc values when the card DOM is first built so there is no jump.
+// tickTimers() owns all subsequent updates via getElementById.
+function arcOffset(nodeId, state) {
+  if (state === 'LEADER') return '0';
+  const t = timerState[nodeId];
+  if (!t || !t.active) return CIRCUM.toFixed(2);
+  const rem = Math.max(0, t.remaining - (Date.now() - t.pollTime));
+  return (CIRCUM * (rem / t.timeout)).toFixed(2);
+}
+function arcColor(nodeId, state) {
+  if (state === 'LEADER') return '#22c55e';
+  const t = timerState[nodeId];
+  if (!t || !t.active) return '#4b5563';
+  const rem = Math.max(0, t.remaining - (Date.now() - t.pollTime));
+  const f   = rem / t.timeout;
+  return f < 0.20 ? '#ef4444' : f < 0.45 ? '#f59e0b' : '#3b82f6';
+}
+function arcLabel(nodeId, state) {
+  if (state === 'LEADER') return '♛';
+  const t = timerState[nodeId];
+  if (!t || !t.active) return '—';
+  const rem = Math.max(0, t.remaining - (Date.now() - t.pollTime));
+  return Math.ceil(rem / 1000);
+}
+
 function renderNodeCards() {
   document.getElementById('node-grid').innerHTML = NODES.map(n => {
     const s = nodeStatuses[n.id];
@@ -284,7 +408,7 @@ function renderNodeCards() {
     const borderColor = { LEADER:'border-yellow-500', CANDIDATE:'border-orange-500', FOLLOWER:'border-gray-700' }[s.state] || 'border-gray-800';
     const pulseClass  = isLeader ? 'leader-pulse' : '';
 
-    const badgeBg = { LEADER:'bg-yellow-500 text-gray-900', CANDIDATE:'bg-orange-500 text-white', FOLLOWER:'bg-blue-700 text-white' }[s.state] || 'bg-gray-700 text-gray-300';
+    const badgeBg   = { LEADER:'bg-yellow-500 text-gray-900', CANDIDATE:'bg-orange-500 text-white', FOLLOWER:'bg-blue-700 text-white' }[s.state] || 'bg-gray-700 text-gray-300';
     const badgeAnim = isCandidate ? 'candidate-blink' : '';
 
     const matchRows = isLeader && s.matchIndex
@@ -298,37 +422,24 @@ function renderNodeCards() {
 
     return `
       <div class="bg-gray-900 rounded-2xl border-2 ${borderColor} ${pulseClass} p-4 transition-all duration-300 flex flex-col gap-3">
-        <!-- Top row: name left, timer circle + badge right -->
-        <div class="flex items-start justify-between">
-          <div class="flex items-center gap-1.5 pt-1">
-            <span class="font-bold text-white">${s.nodeId}</span>
-          </div>
-          <div class="flex flex-col items-center gap-1">
-            <!-- Election countdown circle (r=16, circumference≈100.53) -->
-            <svg width="44" height="44" viewBox="0 0 44 44">
-              <title>Election timeout countdown</title>
-              <!-- Track -->
+        <div class="flex items-center justify-between">
+          <span class="font-bold text-white">${s.nodeId}</span>
+          <div class="flex items-center gap-2">
+            <svg width="36" height="36" viewBox="0 0 44 44">
               <circle cx="22" cy="22" r="16" fill="none" stroke="#1f2937" stroke-width="3.5"/>
-              <!-- Arc — driven by tickTimers() every 80 ms -->
-              <circle id="timer-arc-${s.nodeId}"
-                      cx="22" cy="22" r="16" fill="none"
-                      stroke="#3b82f6" stroke-width="3.5"
+              <circle id="arc-${s.nodeId}" cx="22" cy="22" r="16" fill="none"
+                      stroke="${arcColor(s.nodeId, s.state)}" stroke-width="3.5"
                       stroke-dasharray="${CIRCUM.toFixed(2)}"
-                      stroke-dashoffset="0"
-                      stroke-linecap="round"
-                      transform="rotate(-90 22 22)"
-                      style="transition:stroke-dashoffset 0.08s linear,stroke 0.2s ease"/>
-              <!-- Remaining seconds label -->
-              <text id="timer-label-${s.nodeId}"
-                    x="22" y="27" text-anchor="middle"
-                    font-size="9" font-family="monospace" fill="#3b82f6">—</text>
+                      stroke-dashoffset="${arcOffset(s.nodeId, s.state)}"
+                      stroke-linecap="round" transform="rotate(-90 22 22)"/>
+              <text id="arc-label-${s.nodeId}" x="22" y="27" text-anchor="middle"
+                    font-size="9" font-family="monospace"
+                    fill="${arcColor(s.nodeId, s.state)}">${arcLabel(s.nodeId, s.state)}</text>
             </svg>
-            <!-- State badge -->
             <span class="text-xs font-bold px-2 py-0.5 rounded-full ${badgeBg} ${badgeAnim}">${s.state}</span>
           </div>
         </div>
 
-        <!-- Stats grid -->
         <div class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
           <div class="flex justify-between"><span class="text-gray-500">Term</span>    <span class="text-white font-semibold">${s.currentTerm}</span></div>
           <div class="flex justify-between"><span class="text-gray-500">Commit</span>  <span class="text-white font-semibold">${s.commitIndex}</span></div>
@@ -341,7 +452,6 @@ function renderNodeCards() {
           ${s.votedFor ? `<div class="col-span-2 flex justify-between"><span class="text-gray-500">Voted</span><span class="text-purple-300 font-semibold">${s.votedFor}</span></div>` : ''}
         </div>
 
-        <!-- matchIndex (leader only) -->
         ${matchRows ? `
           <div class="border-t border-gray-800 pt-2 space-y-0.5 text-xs">
             <p class="text-gray-600 mb-1">matchIndex</p>
@@ -354,16 +464,16 @@ function renderNodeCards() {
 function offlineCard(id) {
   return `
     <div class="bg-gray-900 rounded-2xl border-2 border-gray-800 opacity-40 p-4 flex flex-col gap-3">
-      <div class="flex items-start justify-between">
-        <span class="font-bold text-gray-400 pt-1">${id}</span>
-        <div class="flex flex-col items-center gap-1">
-          <svg width="44" height="44" viewBox="0 0 44 44">
+      <div class="flex items-center justify-between">
+        <span class="font-bold text-gray-400">${id}</span>
+        <div class="flex items-center gap-2">
+          <svg width="36" height="36" viewBox="0 0 44 44">
             <circle cx="22" cy="22" r="16" fill="none" stroke="#1f2937" stroke-width="3.5"/>
-            <circle id="timer-arc-${id}" cx="22" cy="22" r="16" fill="none"
+            <circle id="arc-${id}" cx="22" cy="22" r="16" fill="none"
                     stroke="#374151" stroke-width="3.5"
                     stroke-dasharray="${CIRCUM.toFixed(2)}" stroke-dashoffset="${CIRCUM.toFixed(2)}"
                     stroke-linecap="round" transform="rotate(-90 22 22)"/>
-            <text id="timer-label-${id}" x="22" y="27" text-anchor="middle"
+            <text id="arc-label-${id}" x="22" y="27" text-anchor="middle"
                   font-size="9" font-family="monospace" fill="#374151"></text>
           </svg>
           <span class="text-xs font-bold px-2 py-0.5 rounded-full bg-gray-700 text-gray-400">OFFLINE</span>
@@ -380,7 +490,6 @@ function renderLogView() {
   const container = document.getElementById('log-view');
   const legend    = document.getElementById('term-legend');
 
-  // Gather all unique terms seen across all nodes
   const allTerms = new Set();
   NODES.forEach(n => (nodeLogs[n.id] || []).forEach(e => allTerms.add(e.term)));
 
@@ -392,7 +501,6 @@ function renderLogView() {
     return;
   }
 
-  // Build a lookup: nodeId -> Map(index -> entry)
   const entryMaps = {};
   NODES.forEach(n => {
     entryMaps[n.id] = {};
@@ -434,13 +542,7 @@ function renderLogView() {
       );
     }
 
-    // Gap blocks for entries this node doesn't have yet
-    for (let i = (nodeLogs[n.id]?.length || 0) + 1; i <= maxIndex; i++) {
-      // already handled above (entry = undefined → gray)
-    }
-
     const nameColor = isLeader ? 'text-yellow-400 font-semibold' : 'text-gray-500';
-
     return `
       <div class="flex items-center gap-3">
         <span class="text-xs w-14 shrink-0 ${nameColor}">${n.id}</span>
@@ -449,7 +551,6 @@ function renderLogView() {
       </div>`;
   }).join('');
 
-  // Term legend
   if (allTerms.size > 0) {
     legend.innerHTML = '<span class="text-xs text-gray-600 mr-2">Terms:</span>' +
       [...allTerms].sort((a,b)=>a-b).map(t => {
@@ -463,20 +564,32 @@ function renderLogView() {
 }
 
 // ─────────────────────────────────────────────
-//  KV Store
+//  KV Store — sourced from leader's WS payload
 // ─────────────────────────────────────────────
-function renderKvStore(store, leaderId) {
+function renderKvStore() {
   const el  = document.getElementById('kv-store');
   const src = document.getElementById('kv-source');
 
+  // Find the current leader
+  let leaderId  = null;
+  let leaderStore = null;
+  for (const n of NODES) {
+    const s = nodeStatuses[n.id];
+    if (s?.state === 'LEADER') {
+      leaderId    = n.id;
+      leaderStore = s.store;
+      break;
+    }
+  }
+
   src.textContent = leaderId ? `(from ${leaderId})` : '';
 
-  if (!store) {
+  if (!leaderStore) {
     el.innerHTML = '<p class="text-gray-600 text-xs">Waiting for leader…</p>';
     return;
   }
 
-  const entries = Object.entries(store);
+  const entries = Object.entries(leaderStore);
   if (!entries.length) {
     el.innerHTML = '<p class="text-gray-600 text-xs">Store is empty.</p>';
     return;
@@ -506,7 +619,7 @@ function escHtml(s) {
 }
 
 // ─────────────────────────────────────────────
-//  Command Submission
+//  Command Submission  (still REST — one-shot action)
 // ─────────────────────────────────────────────
 function findLeaderPort() {
   for (const n of NODES) {
@@ -526,9 +639,9 @@ async function submitCommand(cmd) {
 
   try {
     const res  = await fetch(`http://localhost:${port}/api/command`, {
-      method: 'POST',
+      method:  'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command: cmd }),
+      body:    JSON.stringify({ command: cmd }),
     });
     const data = await res.json();
     if (data.success) {
@@ -567,71 +680,61 @@ function quickCmd(cmd) {
 }
 
 // ─────────────────────────────────────────────
-//  Election Countdown Tick  (80 ms — smooth arc)
+//  Election countdown — updates arcs every second.
+//  Cards only rebuild on real state changes, so these elements
+//  persist in the DOM and are never reset by a card re-render.
 // ─────────────────────────────────────────────
-// r = 16  →  circumference = 2π × 16 ≈ 100.53
-const CIRCUM = 2 * Math.PI * 16;
-
 function tickTimers() {
   NODES.forEach(n => {
-    const arcEl   = document.getElementById(`timer-arc-${n.id}`);
-    const labelEl = document.getElementById(`timer-label-${n.id}`);
+    const arcEl   = document.getElementById(`arc-${n.id}`);
+    const labelEl = document.getElementById(`arc-label-${n.id}`);
     if (!arcEl || !labelEl) return;
 
-    const t         = timerState[n.id];
-    const nodeState = nodeStatuses[n.id]?.state;
+    const s = nodeStatuses[n.id];
+    const t = timerState[n.id];
 
-    // ── Offline ──
-    if (!nodeStatuses[n.id]) {
+    if (!s) {
       arcEl.setAttribute('stroke-dashoffset', CIRCUM.toFixed(2));
       arcEl.setAttribute('stroke', '#374151');
       labelEl.textContent = '';
       return;
     }
 
-    // ── Leader: full steady green ring ──
-    if (nodeState === 'LEADER') {
+    if (s.state === 'LEADER') {
       arcEl.setAttribute('stroke-dashoffset', '0');
       arcEl.setAttribute('stroke', '#22c55e');
-      labelEl.textContent = '♛';
       labelEl.setAttribute('fill', '#22c55e');
+      labelEl.textContent = '♛';
       return;
     }
 
-    // ── No data yet ──
-    if (!t?.active) {
-      arcEl.setAttribute('stroke-dashoffset', (CIRCUM * 0.5).toFixed(2));
-      arcEl.setAttribute('stroke', '#6b7280');
+    if (!t || !t.active) {
+      arcEl.setAttribute('stroke-dashoffset', CIRCUM.toFixed(2));
+      arcEl.setAttribute('stroke', '#4b5563');
+      labelEl.setAttribute('fill', '#4b5563');
       labelEl.textContent = '—';
-      labelEl.setAttribute('fill', '#6b7280');
       return;
     }
 
-    // ── Follower / Candidate: interpolate since last poll ──
-    const localElapsed   = Date.now() - t.pollTime;
-    const localRemaining = Math.max(0, t.remaining - localElapsed);
-    const fraction       = localRemaining / t.timeout;
-    const offset         = CIRCUM * (1 - fraction);
-
-    // Blue → amber → red as deadline approaches
-    const color = fraction < 0.20 ? '#ef4444'
-                : fraction < 0.45 ? '#f59e0b'
-                :                   '#3b82f6';
+    // Fill up as election approaches: empty ring = lots of time, full ring = about to fire
+    const elapsed   = Date.now() - t.pollTime;
+    const remaining = Math.max(0, t.remaining - elapsed);
+    const fraction  = t.timeout > 0 ? remaining / t.timeout : 0;
+    const offset    = CIRCUM * fraction;
+    const color     = fraction < 0.20 ? '#ef4444' : fraction < 0.45 ? '#f59e0b' : '#3b82f6';
 
     arcEl.setAttribute('stroke-dashoffset', offset.toFixed(2));
     arcEl.setAttribute('stroke', color);
     labelEl.setAttribute('fill', color);
-    // Show remaining seconds with 1 decimal
-    labelEl.textContent = (localRemaining / 1000).toFixed(1);
+    labelEl.textContent = Math.ceil(remaining / 1000);
   });
 }
 
 // ─────────────────────────────────────────────
-//  Boot
+//  Boot — open WebSocket to every node
 // ─────────────────────────────────────────────
-poll();
-setInterval(poll, 1500);
-setInterval(tickTimers, 80);
+NODES.forEach(connectNode);
+setInterval(tickTimers, 1000);
 </script>
 </body>
 </html>

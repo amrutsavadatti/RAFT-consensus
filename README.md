@@ -127,15 +127,16 @@ docker-compose up --build
 # then visit http://localhost:3000
 ```
 
-The dashboard polls all four nodes every 1.5 s and shows:
+The dashboard opens a persistent WebSocket (`/ws/state`) to each node and receives push updates every 300 ms — 5× more responsive than polling.
 
 | Panel | What it shows |
 |-------|---------------|
 | **Node Cards** | State badge (LEADER / FOLLOWER / CANDIDATE / OFFLINE), term, commit index, log size, leader ID, voted-for, and matchIndex (leader only). The leader card glows and pulses. |
 | **Log Replication** | Per-node log blocks coloured by term; green ring = committed. Hover a block to see the command. |
-| **KV Store** | Live key-value snapshot read from the leader's `/api/store`. |
-| **Submit Command** | Text input + quick buttons that POST to the leader automatically. |
-| **Event Feed** | Detected state changes between polls (role transitions, term bumps, new commits, nodes going offline/online). |
+| **KV Store** | Live key-value snapshot pushed from the leader's WebSocket payload. |
+| **Submit Command** | Text input + quick buttons that POST to the leader automatically (REST). |
+| **Event Feed** | Real-time state changes pushed over WebSocket (role transitions, term bumps, new commits, nodes going offline/online). |
+| **Connection status** | Per-node dots in the header (green = live, yellow = connecting, red = disconnected). Auto-reconnects after 2 s. |
 
 ## Project Structure
 
