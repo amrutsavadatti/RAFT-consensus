@@ -5,21 +5,29 @@ A distributed key-value store built with the RAFT consensus algorithm, using **J
 ## Architecture
 
 ```
-┌───────────────────────────────────────────────────┐
-│                  Docker Network                   │
-│                                                   │
-│  ┌───────────┐   ┌───────────┐   ┌───────────┐    │
-│  │  Node 1   │   │  Node 2   │   │  Node 3   │    │
-│  │ REST:8081 │   │ REST:8082 │   │ REST:8083 │    │
-│  │ gRPC:9091 │   │ gRPC:9092 │   │ gRPC:9093 │    │
-│  └─────┬─────┘   └─────┬─────┘   └─────┬─────┘    │
-│        │    gRPC RPCs  │               │          │
-│        └───────────────┴───────────────┘          │
-└───────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│                        Docker Network                        │
+│                                                              │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐       │
+│  │    Node 1    │  │    Node 2    │  │    Node 3    │  ...   │
+│  │  REST :8081  │  │  REST :8082  │  │  REST :8083  │       │
+│  │  gRPC :9091  │  │  gRPC :9092  │  │  gRPC :9093  │       │
+│  │  WS   :8081  │  │  WS   :8082  │  │  WS   :8083  │       │
+│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘       │
+│         │   gRPC RPCs     │                 │               │
+│         └─────────────────┴─────────────────┘               │
+└──────────────────────────────────────────────────────────────┘
+         ▲ WebSocket /ws/state (push every 300 ms)
+         │
+  ┌──────┴──────┐
+  │  Frontend   │  http://localhost:3000
+  │  (nginx)    │
+  └─────────────┘
 ```
 
-- **gRPC** = node-to-node (RequestVote, AppendEntries)
-- **REST** = external API (status, health, KV operations)
+- **gRPC** = node-to-node consensus RPCs (RequestVote, AppendEntries)
+- **REST** = external client API (status, health, KV operations, command submit)
+- **WebSocket** = server-push to the frontend dashboard (`/ws/state`, one connection per node)
 
 ## Quick Start
 
@@ -142,37 +150,67 @@ The dashboard opens a persistent WebSocket (`/ws/state`) to each node and receiv
 
 ```
 ├── frontend/
-│   ├── index.html                      # Tailwind + vanilla JS visualizer (Phase 5)
+│   ├── index.html                      # Tailwind + vanilla JS dashboard (Phase 5 & 6)
 │   └── nginx.conf                      # Served on port 3000 via nginx
 ├── src/
 │   ├── main/
 │   │   ├── proto/
 │   │   │   └── raft.proto              # gRPC service + message definitions
-│   │   ├── java/com/raft/
-│   │   │   ├── RaftApplication.java    # Spring Boot entry point
+│   │   ├── java/com/raft_consensus/
+│   │   │   ├── RaftConsensusApplication.java  # Spring Boot entry point
 │   │   │   ├── config/
-│   │   │   │   ├── RaftConfig.java     # Bean wiring
-│   │   │   │   └── RaftProperties.java # Configuration properties
+│   │   │   │   ├── RaftConfig.java            # Bean wiring
+│   │   │   │   └── RaftProperties.java        # Configuration properties
 │   │   │   ├── core/
-│   │   │   │   ├── NodeState.java      # FOLLOWER | CANDIDATE | LEADER
-│   │   │   │   ├── RaftLogEntry.java   # Log entry POJO
-│   │   │   │   ├── RaftNode.java       # Core RAFT algorithm (framework-agnostic)
-│   │   │   │   ├── RaftScheduler.java  # Election & heartbeat timers
-│   │   │   │   └── StateMachine.java   # In-memory key-value state machine
+│   │   │   │   ├── NodeState.java             # FOLLOWER | CANDIDATE | LEADER
+│   │   │   │   ├── RaftLogEntry.java          # Log entry POJO
+│   │   │   │   ├── RaftNode.java              # Core RAFT algorithm (framework-agnostic)
+│   │   │   │   ├── RaftScheduler.java         # Election & heartbeat timers
+│   │   │   │   └── StateMachine.java          # In-memory key-value state machine
 │   │   │   ├── grpc/
 │   │   │   │   ├── server/
-│   │   │   │   │   └── RaftGrpcService.java  # Handles incoming RPCs
+│   │   │   │   │   └── RaftGrpcService.java   # Handles incoming RPCs
 │   │   │   │   └── client/
-│   │   │   │       └── RaftGrpcClient.java   # Sends RPCs to peers
-│   │   │   └── rest/
-│   │   │       └── RaftController.java # REST API (status, store, log, command, health)
+│   │   │   │       └── RaftGrpcClient.java    # Sends RPCs to peers
+│   │   │   ├── rest/
+│   │   │   │   └── RaftController.java        # REST API (status, store, log, command, health)
+│   │   │   └── websocket/
+│   │   │       ├── RaftWebSocketConfig.java   # Registers /ws/state endpoint (@EnableWebSocket)
+│   │   │       ├── RaftWebSocketHandler.java  # Manages sessions; exposes broadcast()
+│   │   │       └── RaftWebSocketBroadcaster.java  # @Scheduled 300 ms push of full node state
 │   │   └── resources/
-│   │       └── application.yml         # Config (overridden by env vars)
+│   │       └── application.properties  # Config (overridden by env vars in Docker)
 │   └── test/
 │       └── java/com/raft_consensus/core/
-│           └── RaftFaultToleranceTest.java   # 11 fault tolerance unit tests (Phase 4)
+│           └── RaftFaultToleranceTest.java    # 11 fault tolerance unit tests (Phase 4)
 └── docker-compose.yml                  # 4 RAFT nodes + frontend nginx service
 ```
+
+## WebSocket Push Protocol
+
+Each node exposes a WebSocket endpoint at `/ws/state`. The backend (`RaftWebSocketBroadcaster`) pushes a single JSON message every **300 ms** to all connected clients. The message is a superset of the three REST endpoints, bundled into one frame:
+
+```json
+{
+  "nodeId": "node1",
+  "state": "LEADER",
+  "currentTerm": 3,
+  "votedFor": "node1",
+  "leaderId": "node1",
+  "commitIndex": 5,
+  "lastApplied": 5,
+  "logSize": 5,
+  "storeSize": 2,
+  "nextIndex":  { "node2": 6, "node3": 6, "node4": 6 },
+  "matchIndex": { "node2": 5, "node3": 5, "node4": 5 },
+  "peers": ["node2:9090", "node3:9090", "node4:9090"],
+  "electionTimer": { "active": false, "remaining": 0, "timeout": 0, "fraction": 1.0 },
+  "log":   [ { "index": 1, "term": 1, "command": "SET key val" }, ... ],
+  "store": { "key": "val" }
+}
+```
+
+The frontend opens **4 persistent WebSocket connections** (one per node) and updates the UI reactively on each message. Command submission (`POST /api/command`) remains a plain REST call.
 
 ## Phases
 
@@ -181,3 +219,4 @@ The dashboard opens a persistent WebSocket (`/ws/state`) to each node and receiv
 - [x] Phase 3: Log replication
 - [x] Phase 4: Fault tolerance testing
 - [x] Phase 5: Frontend visualization
+- [x] Phase 6: WebSocket live push (replaced REST polling)
